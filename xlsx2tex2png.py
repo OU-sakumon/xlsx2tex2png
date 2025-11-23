@@ -11,16 +11,13 @@ from pdf2image import convert_from_path
 from PIL import Image
 
 # ===== 設定 =====
-WIDTH = 600          # 画像の幅（ピクセル）
-HEIGHT = 480         # 画像の高さ（ピクセル）
-
 # 複数のシート・列セットを指定
-# 各セットは (シート名, 開始列, 終了列) のタプル
+# 各セットは (シート名, 幅, 高さ, 開始列, 終了列) のタプル
 # 終了列がNoneの場合は最後の列まで処理
 SHEET_COLUMN_SETS = [
-    ("SHEET", "START", "END"),
-    ("SHEET", "START", "END"),
-    ("SHEET", "START", "END"),
+    ("SHEET", 600, 480, "START", "END"),
+    ("SHEET", 600, 480, "START", "END"),
+    ("SHEET", 600, 480, "START", "END"),
 ]
 
 # フォント設定（macOS用）
@@ -40,26 +37,25 @@ class XlsxToTeXToPng:
         # 設定の妥当性チェック
         self.validate_config()
     
-    def get_sheet_size(self):
-        """
-        シート名に応じて画像サイズを取得する
-        
-        Args:
-            sheet_name (str): シート名
-        
-        Returns:
-            tuple: (width, height) のタプル
-        """
-        return WIDTH, HEIGHT
-    
     def validate_config(self):
         """設定の妥当性をチェックする"""
         if not SHEET_COLUMN_SETS:
             raise ValueError("SHEET_COLUMN_SETSが空です。少なくとも1つのシート・列セットを指定してください。")
         
-        for i, (sheet_name, start_col, end_col) in enumerate(SHEET_COLUMN_SETS):
+        for i, config in enumerate(SHEET_COLUMN_SETS):
+            if len(config) != 5:
+                raise ValueError(f"セット {i+1}: 設定は (シート名, 幅, 高さ, 開始列, 終了列) の5要素である必要があります")
+            
+            sheet_name, width, height, start_col, end_col = config
+            
             if not sheet_name:
                 raise ValueError(f"セット {i+1}: シート名が空です")
+            
+            # 幅と高さの妥当性チェック
+            if not isinstance(width, (int, float)) or width <= 0:
+                raise ValueError(f"セット {i+1}: 幅は正の数である必要があります")
+            if not isinstance(height, (int, float)) or height <= 0:
+                raise ValueError(f"セット {i+1}: 高さは正の数である必要があります")
             
             # 列指定の妥当性チェック
             try:
@@ -176,10 +172,13 @@ class XlsxToTeXToPng:
         raw_content = raw_content.replace('_x000D_', '\r')
         raw_content = raw_content.replace('_x000A_', '\n')
         
-        # 3) 全体を一度に処理してから行ごとに分割
+        # 3) 数式の$記号の対応をチェック・修正
+        raw_content = self.fix_math_delimiters(raw_content)
+        
+        # 4) 全体を一度に処理してから行ごとに分割
         processed_content = self.process_cell_content(raw_content)
         
-        # 4) 行ごとに分割して結合（行末に強制改行 \\ を付与）
+        # 5) 行ごとに分割して結合（行末に強制改行 \\ を付与）
         lines = processed_content.splitlines()
         return "\\\\\n".join(lines)
     
@@ -224,6 +223,26 @@ class XlsxToTeXToPng:
             protected_text = protected_text.replace(placeholder, math_part)
         
         return protected_text
+    
+    def fix_math_delimiters(self, text):
+        """
+        数式の$記号の対応をチェック・修正する
+        
+        Args:
+            text (str): 処理するテキスト
+        
+        Returns:
+            str: 修正されたテキスト
+        """
+        # $記号の数をカウント
+        dollar_count = text.count('$')
+        
+        # $記号の数が奇数の場合、最後に$を追加
+        if dollar_count % 2 != 0:
+            print(f"警告: 数式の$記号が対応していません。自動修正します: '{text[:50]}...'")
+            text = text + '$'
+        
+        return text
 
     def process_cell_content(self, text):
         """
@@ -237,144 +256,11 @@ class XlsxToTeXToPng:
         Returns:
             str: 処理された文字列
         """
-        # まず数式を修正（正規表現を修正）
-        # 数式を検索して置換
-        def replace_math(match):
-            return self.fix_math_content(match.group(0))
-        
-        # 正規表現で数式を検索して置換
-        text = re.sub(r'\$[^$]+?\$', replace_math, text)
-        
-        # 数式でない部分で変数が単独で存在する場合の補正
-        text = self.fix_standalone_variables(text)
-        
+        # 数式部分をそのまま保持（補正は行わない）
         # テキスト部分をエスケープ（数式部分はそのまま）
         result = self.escape_text_parts(text)
         
         return result
-    
-    def fix_math_content(self, math_content):
-        """
-        数式内容を修正する（関数名の後にスペースを追加、変数の補正など）
-        
-        Args:
-            math_content (str): 数式内容（$を含む）
-        
-        Returns:
-            str: 修正された数式内容
-        """
-        # 数式の内容部分を取得（$を除く）
-        if math_content.startswith('$') and math_content.endswith('$'):
-            inner_content = math_content[1:-1]
-        else:
-            inner_content = math_content
-        
-        # 1) 未バックスラッシュの関数名を補正（例: sinx -> \sin x, loga -> \log a）
-        for func in ['sin', 'cos', 'tan']:
-            pattern = rf'(?<!\\)\b{func}(?!h)'
-            inner_content = re.sub(pattern, rf'\\{func}', inner_content)
-
-        # よく使う他の関数（ハイパボリックでないもの）も補正
-        for func in ['log', 'ln', 'exp']:
-            pattern = rf'(?<!\\)\b{func}'
-            inner_content = re.sub(pattern, rf'\\{func}', inner_content)
-
-        # 2) 関数名の直後が変数・数字・別の制御綴（\\alpha など）の場合にスペースを補う
-        space_fix_targets = ['sin', 'cos', 'tan', 'log', 'ln', 'exp', 'sqrt', 'lim', 'max', 'min']
-        for func in space_fix_targets:
-            # 直後が英字/数字のとき（例: \\sinx, \\log10 -> それぞれ " ")
-            inner_content = re.sub(rf'(\\{func})([A-Za-z0-9])', rf'\1 \2', inner_content)
-            # 直後が別の制御綴（例: \\sin\\alpha -> "\\sin \\alpha"）
-            inner_content = re.sub(rf'(\\{func})(\\[A-Za-z]+)', rf'\1 \2', inner_content)
-
-        # 3) よくあるUnicode記号をTeXに置換（数式内のみ）
-        unicode_to_tex = {
-            '×': r'\\times ',
-            '·': r'\\cdot ',
-            '∙': r'\\cdot ',
-            '・': r'\\cdot ',
-            '÷': r'\\div ',
-            '±': r'\\pm ',
-            '∓': r'\\mp ',
-            '∞': r'\\infty ',
-            'π': r'\\pi ',
-            '≤': r'\\leq ',
-            '≦': r'\\leq ',
-            '≥': r'\\geq ',
-            '≧': r'\\geq ',
-            '≠': r'\\neq ',
-            '≈': r'\\approx ',
-            '≒': r'\\simeq ',
-            '→': r'\\to ',
-            '←': r'\\leftarrow ',
-            '↔': r'\\leftrightarrow ',
-            '⇒': r'\\Rightarrow ',
-            '⇔': r'\\Leftrightarrow ',
-            '∈': r'\\in ',
-            '∋': r'\\ni ',
-            '⊂': r'\\subset ',
-            '⊆': r'\\subseteq ',
-            '⊃': r'\\supset ',
-            '⊇': r'\\supseteq ',
-            '∪': r'\\cup ',
-            '∩': r'\\cap ',
-            '°': r'^\\circ',
-            '（': '(',
-            '）': ')',
-        }
-        for uni, tex in unicode_to_tex.items():
-            inner_content = inner_content.replace(uni, tex)
-
-        # 元の形式に戻す
-        if math_content.startswith('$') and math_content.endswith('$'):
-            return f'${inner_content}$'
-        else:
-            return inner_content
-    
-    def fix_standalone_variables(self, text):
-        """
-        数式外で単独で存在する変数を適切に処理する
-        
-        Args:
-            text (str): 処理するテキスト
-        
-        Returns:
-            str: 修正されたテキスト
-        """
-        # 一般的な変数名のリスト
-        common_variables = ['x', 'y', 'z', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w']
-        
-        # 関数名として使われる可能性が高い文字を除外
-        function_names = ['f', 'g', 'h']
-        
-        # 数式部分を一時的に保護
-        math_parts = []
-        protected_text = text
-        
-        # 数式部分を抽出して保護
-        for i, match in enumerate(re.finditer(r'\$[^$]+\$', text)):
-            placeholder = f"__MATH_PLACEHOLDER_{i}__"
-            math_parts.append(match.group(0))
-            protected_text = protected_text.replace(match.group(0), placeholder, 1)
-        
-        # 数式外の部分で変数を処理
-        for var in common_variables:
-            # 関数名として使われる可能性が高い場合は除外
-            if var in function_names:
-                # より厳密な条件：前が英字でない、後が英字・数字・括弧でない
-                pattern = rf'(?<![A-Za-z0-9\\$]){var}(?![A-Za-z0-9\\$\(])'
-            else:
-                # 一般的な変数：前が英字でない、後が英字・数字でない
-                pattern = rf'(?<![A-Za-z0-9\\$]){var}(?![A-Za-z0-9\\$])'
-            
-            protected_text = re.sub(pattern, f'${var}$', protected_text)
-        
-        # 保護した数式部分を復元
-        for i, math_part in enumerate(math_parts):
-            placeholder = f"__MATH_PLACEHOLDER_{i}__"
-            protected_text = protected_text.replace(placeholder, math_part)
-        
-        return protected_text
     
     def escape_text_parts(self, text):
         """
@@ -416,119 +302,26 @@ class XlsxToTeXToPng:
         Returns:
             str: エスケープされたテキスト
         """
-        # 関数名のバックスラッシュを保護
-        protected_text = self.protect_function_backslashes(text)
-        
         # テキスト部分のみをエスケープ
         special_chars = {
             '&': '\\&',
             '%': '\\%',
             '#': '\\#',
             '~': '\\textasciitilde{}',
-            '^': '\\textasciicircum{}',
-            '_': '\\_',
             '{': '\\{',
             '}': '\\}',
+            '\\': '\\textbackslash{}',
         }
         
         for char, replacement in special_chars.items():
-            protected_text = protected_text.replace(char, replacement)
+            text = text.replace(char, replacement)
         
-        return protected_text
-    
-    def escape_tex_chars(self, text):
-        """
-        TeX特殊文字をエスケープする（関数名のバックスラッシュと数式内の記号は保護）
+        # ^ と _ は数式外でのみエスケープ（数式内ではそのまま使用）
+        # 数式外の ^ を \textasciicircum に変換
+        text = re.sub(r'([^$]*?)\^([^$]*?)(?=\$|$)', r'\1\\textasciicircum{}\2', text)
+        text = re.sub(r'([^$]*?)_([^$]*?)(?=\$|$)', r'\1\\_\2', text)
         
-        Args:
-            text (str): エスケープするテキスト
-        
-        Returns:
-            str: エスケープされたテキスト
-        """
-        # まず数式部分を保護（関数名のバックスラッシュ保護より先に）
-        math_parts = []
-        temp_text = text
-        
-        # 数式部分を抽出して保護
-        for i, match in enumerate(re.finditer(r'\$[^$]+\$', temp_text)):
-            placeholder = f"__MATH_PLACEHOLDER_{i}__"
-            math_parts.append(match.group(0))
-            temp_text = temp_text.replace(match.group(0), placeholder, 1)
-        
-        # 関数名のバックスラッシュを保護
-        temp_text = self.protect_function_backslashes(temp_text)
-        
-        # テキスト部分のみをエスケープ
-        special_chars = {
-            '&': '\\&',
-            '%': '\\%',
-            '#': '\\#',
-            '~': '\\textasciitilde{}',
-            '^': '\\textasciicircum{}',
-            '_': '\\_',
-            '{': '\\{',
-            '}': '\\}',
-        }
-        
-        for char, replacement in special_chars.items():
-            temp_text = temp_text.replace(char, replacement)
-        
-        # 保護した数式部分を復元
-        for i, math_part in enumerate(math_parts):
-            placeholder = f"__MATH_PLACEHOLDER_{i}__"
-            temp_text = temp_text.replace(placeholder, math_part)
-        
-        return temp_text
-    
-    def protect_function_backslashes(self, text):
-        """
-        関数名のバックスラッシュを保護する
-        
-        Args:
-            text (str): 処理するテキスト
-        
-        Returns:
-            str: 関数名のバックスラッシュが保護されたテキスト
-        """
-        # 一般的な数学関数と記号のリスト
-        math_functions = [
-            'sin', 'cos', 'tan', 'cot', 'sec', 'csc',
-            'arcsin', 'arccos', 'arctan', 'arccot', 'arcsec', 'arccsc',
-            'sinh', 'cosh', 'tanh', 'coth', 'sech', 'csch',
-            'log', 'ln', 'exp', 'sqrt', 'lim', 'max', 'min',
-            'sum', 'prod', 'int', 'iint', 'iiint', 'oint',
-            'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta',
-            'eta', 'theta', 'iota', 'kappa', 'lambda', 'mu',
-            'nu', 'xi', 'omicron', 'pi', 'rho', 'sigma',
-            'tau', 'upsilon', 'phi', 'chi', 'psi', 'omega',
-            # 数学記号
-            'neq', 'leq', 'geq', 'approx', 'simeq', 'to', 'leftarrow', 
-            'rightarrow', 'leftrightarrow', 'Rightarrow', 'Leftrightarrow',
-            'in', 'ni', 'subset', 'subseteq', 'supset', 'supseteq',
-            'cup', 'cap', 'times', 'div', 'pm', 'mp', 'infty',
-            'quad', 'qquad', 'hspace', 'vspace'
-        ]
-        
-        protected_text = text
-        
-        # 各関数名のバックスラッシュを保護
-        for func in math_functions:
-            # 既にバックスラッシュが付いている関数名を保護
-            pattern = rf'\\{func}\b'
-            replacement = f'__PROTECTED_BACKSLASH_{func}__'
-            protected_text = re.sub(pattern, replacement, protected_text)
-        
-        # 一般的なバックスラッシュをエスケープ（関数名以外）
-        # 関数名のバックスラッシュは既に保護されているので、残りのバックスラッシュのみ処理
-        protected_text = protected_text.replace('\\', '\\textbackslash{}')
-        
-        # 保護した関数名のバックスラッシュを復元
-        for func in math_functions:
-            replacement = f'__PROTECTED_BACKSLASH_{func}__'
-            protected_text = protected_text.replace(replacement, f'\\{func}')
-        
-        return protected_text
+        return text
 
     def convert_tex_to_png(self, tex_content, output_png_path, width, height):
         """
@@ -557,6 +350,7 @@ class XlsxToTeXToPng:
 \\usepackage{{varwidth}}
 \\usepackage[legacycolonsymbols]{{mathtools}}
 \\setmainfont{{{MAIN_FONT}}}
+\\renewcommand{{\\d}}{{\\displaystyle}}
 \\begin{{document}}
 \\begin{{varwidth}}{{\\textwidth}}
 {tex_content}
@@ -583,8 +377,6 @@ class XlsxToTeXToPng:
             except subprocess.CalledProcessError as e:
                 print(f"エラー: xelatexの実行に失敗しました。")
                 print(f"エラー詳細: {e}")
-                print(f"stdout: {e.stdout}")
-                print(f"stderr: {e.stderr}")
                 print("TeX Live または MiKTeX がインストールされ、PATHが通っているか確認してください。")
                 return False
             except FileNotFoundError as e:
@@ -663,9 +455,6 @@ class XlsxToTeXToPng:
         if df is None or df.empty:
             return 0
         
-        # シート名に応じてサイズを決定
-        sheet_width, sheet_height = self.get_sheet_size()
-        
         # 列の範囲を決定
         start_col_idx = self.column_to_index(start_col) if start_col is not None else 0
         if end_col is not None:
@@ -698,25 +487,33 @@ class XlsxToTeXToPng:
             success_rows = set()  # 成功した行番号を記録
             total_cells = len(column_data)
             
-            print(f"  列 {col_display} の処理を開始... (サイズ: {sheet_width}x{sheet_height})")
+            print(f"  列 {col_display} の処理を開始... (サイズ: {width}x{height})")
             
             for row_idx, cell in enumerate(column_data):
                 if pd.isna(cell) or str(cell).strip() == "":
                     continue
                 
                 # セルをTeXに変換
-                tex_content = self.cell_to_tex(cell)
-                if not tex_content:
+                try:
+                    tex_content = self.cell_to_tex(cell)
+                    if not tex_content:
+                        continue
+                    
+                    # 出力ファイル名を生成（行番号のみ）
+                    output_name = f"{row_idx+1}"
+                    output_path = output_folder / f"{output_name}.png"
+                    
+                    # TeXをPNGに変換（指定されたサイズを使用）
+                    if self.convert_tex_to_png(tex_content, output_path, width, height):
+                        success_count += 1
+                        success_rows.add(row_idx + 1)
+                    else:
+                        print(f"  ✗ 行{row_idx+1}の変換に失敗: '{str(cell)[:50]}...'")
+                        
+                except Exception as e:
+                    print(f"  ✗ 行{row_idx+1}の処理中にエラー: {e}")
+                    print(f"    セル内容: '{str(cell)[:100]}...'")
                     continue
-                
-                # 出力ファイル名を生成（行番号のみ）
-                output_name = f"{row_idx+1}"
-                output_path = output_folder / f"{output_name}.png"
-                
-                # TeXをPNGに変換（シート固有のサイズを使用）
-                if self.convert_tex_to_png(tex_content, output_path, sheet_width, sheet_height):
-                    success_count += 1
-                    success_rows.add(row_idx + 1)
             
             # 完了メッセージの詳細化
             # この列でデータが存在するセルの総数を計算
@@ -758,14 +555,14 @@ class XlsxToTeXToPng:
         
         print(f"変換開始: {input_path}")
         print(f"処理セット: {len(SHEET_COLUMN_SETS)}個")
-        for i, (sheet_name, start_col, end_col) in enumerate(SHEET_COLUMN_SETS, 1):
-            print(f"  [{i}] シート: {sheet_name}, 列: {start_col} - {end_col if end_col else '最後'}")
+        for i, (sheet_name, width, height, start_col, end_col) in enumerate(SHEET_COLUMN_SETS, 1):
+            print(f"  [{i}] シート: {sheet_name}, サイズ: {width}x{height}, 列: {start_col} - {end_col if end_col else '最後'}")
         
         total_success = 0
         total_sets = len(SHEET_COLUMN_SETS)
         
-        for i, (sheet_name, start_col, end_col) in enumerate(SHEET_COLUMN_SETS, 1):
-            print(f"\n[{i}/{total_sets}] シート '{sheet_name}' の処理を開始...")
+        for i, (sheet_name, width, height, start_col, end_col) in enumerate(SHEET_COLUMN_SETS, 1):
+            print(f"\n[{i}/{total_sets}] シート '{sheet_name}' の処理を開始... (サイズ: {width}x{height})")
             
             # xlsxを読み込み
             df = self.read_xlsx(input_path, sheet_name)
@@ -773,8 +570,8 @@ class XlsxToTeXToPng:
                 print(f"✗ エラー: シート '{sheet_name}' の読み込みに失敗")
                 continue
             
-            # 列ごとに個別に処理
-            success_count = self.convert_single_column_range(df, output_name, sheet_name, start_col, end_col)
+            # 列ごとに個別に処理（幅と高さを整数に変換）
+            success_count = self.convert_single_column_range(df, output_name, sheet_name, start_col, end_col, int(width), int(height))
             if success_count > 0:
                 total_success += 1
                 print(f"✓ シート '{sheet_name}' 完了")
@@ -783,39 +580,18 @@ class XlsxToTeXToPng:
         return total_success > 0
 
     def process_all_files(self):
-        """同じディレクトリにあるすべてのxlsxファイルを処理"""
-        # 現在のディレクトリからxlsxファイルを検索
-        current_dir = Path(".")
-        xlsx_files = list(current_dir.glob("*.xlsx"))
-        
-        if not xlsx_files:
-            print("エラー: 現在のディレクトリにxlsxファイルが見つかりません")
+        """指定されたxlsxファイルを処理"""
+        if not self.input_file.exists():
+            print(f"エラー: ファイル '{self.input_file}' が見つかりません")
             return False
         
-        print(f"見つかったxlsxファイル: {len(xlsx_files)}個")
-        for file in xlsx_files:
-            print(f"  - {file.name}")
+        # 変換実行
+        success = self.convert_xlsx_to_png(
+            xlsx_file=self.input_file,
+            output_name=self.input_file.stem
+        )
         
-        total_success = 0
-        total_files = len(xlsx_files)
-        
-        for i, xlsx_file in enumerate(xlsx_files, 1):
-            print(f"\n[{i}/{total_files}] ファイル '{xlsx_file.name}' の処理を開始...")
-            
-            # 変換実行
-            success = self.convert_xlsx_to_png(
-                xlsx_file=xlsx_file,
-                output_name=xlsx_file.stem
-            )
-            
-            if success:
-                total_success += 1
-                print(f"✓ ファイル '{xlsx_file.name}' 完了")
-            else:
-                print(f"✗ ファイル '{xlsx_file.name}' 失敗")
-        
-        print(f"\n処理完了: {total_success}/{total_files} ファイルが成功")
-        return total_success > 0
+        return success
 
 
 def main():
